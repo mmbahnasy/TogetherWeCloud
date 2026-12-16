@@ -57,24 +57,42 @@ curl -X POST http://127.0.0.1:3000/containers \
 ```
 
 A successful request returns the Docker-generated unique container ID and the
-server selected for the container:
+server selected for the container, plus its per-user network assignment:
 
 ```json
 {
   "container_id": "0123456789abcdef...",
   "name": "demo",
   "image": "nginx:latest",
-  "server": "192.0.2.10"
+  "server": "192.0.2.10",
+  "vlan_id": 100,
+  "ip_address": "10.0.0.1"
 }
 ```
 
-Container ownership is stored in the `user_containers` SQLite table in the
-database configured by `CLOUD_DB_PATH`. The database records one row
-per container, so a user can own multiple containers. To create the empty
-schema without starting the API, run `python scripts/create_db.py`; it reads
-`CLOUD_DB_PATH` from `configuration/config.yaml`. Pass `--db <path>` to
-override the database file or `--config <path>` to use another configuration
-file. The script leaves an existing database unchanged.
+The shared SQLite database configured by `CLOUD_DB_PATH` contains:
+
+- `user_containers` — each created container and its owner.
+- `user_vlans` — one persistent, unique VLAN assignment per user.
+- `container_networks` — each container's VLAN and static IP assignment.
+
+To create the empty schema without starting the API, run
+`python scripts/create_db.py`; it reads `CLOUD_DB_PATH` from
+`configuration/config.yaml`. Pass `--db <path>` to override the database file
+or `--config <path>` to use another configuration file. The script creates
+missing tables and indexes without deleting existing records.
+
+Containers run with Docker networking disabled and attach their `eth0`
+interface to the OVS bridge `br0`. Each user receives a persistent VLAN from
+100–4094; all of that user's containers use the same VLAN. A distinct static
+`/20` subnet is assigned per VLAN from `10.0.0.0/8`, and each container receives
+a unique IP from its user's subnet. No gateway is configured, so this provides
+same-user container connectivity but not access to other networks or the
+internet. Every server must have OVS installed, a configured `br0`, Docker
+access for the SSH account, non-interactive `sudo` access for OVS and network
+commands, and VLANs 100–4094 allowed on the network trunk. See
+[doc/DEBIAN_13_OVS_SETUP.md](doc/DEBIAN_13_OVS_SETUP.md) for Debian 13 server
+preparation.
 
 Run with a custom config file:
 
