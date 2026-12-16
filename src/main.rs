@@ -3,6 +3,7 @@ use std::{
     fs,
     net::IpAddr,
     process::{self, Command},
+    sync::{Arc, Mutex},
 };
 
 use axum::{
@@ -11,6 +12,7 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 mod config;
@@ -23,13 +25,15 @@ use monitor::{SERVER_LOADS, ServerLoad, start_server_monitor};
 
 const DEFAULT_CONFIG_PATH: &str = "configuration/config.yaml";
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AppState {
     ssh_connect_timeout_seconds: u64,
+    database: Arc<Mutex<Connection>>,
 }
 
 #[derive(Deserialize)]
 struct CreateContainerRequest {
+    user_id: String,
     name: String,
     image: String,
 }
@@ -43,6 +47,7 @@ struct ServerStatus {
 
 #[derive(Serialize)]
 struct CreateContainerResponse {
+    container_id: String,
     name: String,
     image: String,
     server: IpAddr,
@@ -66,6 +71,7 @@ fn run_server() -> Result<(), Box<dyn Error>> {
     let config_contents = fs::read_to_string(config_path)?;
     let config: Config = serde_yaml::from_str(&config_contents)?;
     config.validate()?;
+    let database = open_database(&config.database_path)?;
 
     let first_scan = start_server_monitor(
         config.servers.clone(),
@@ -80,6 +86,7 @@ fn run_server() -> Result<(), Box<dyn Error>> {
         .route("/containers", post(create_container_handler))
         .with_state(AppState {
             ssh_connect_timeout_seconds: config.ssh_connect_timeout_seconds,
+            database: Arc::new(Mutex::new(database)),
         });
 
     let address = format!("{}:{}", config.host, config.port);
@@ -126,19 +133,50 @@ async fn create_container_handler(
     State(state): State<AppState>,
     Json(request): Json<CreateContainerRequest>,
 ) -> Result<(StatusCode, Json<CreateContainerResponse>), (StatusCode, Json<ErrorResponse>)> {
+    if request.user_id.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "user_id must not be empty".to_owned(),
+            }),
+        ));
+    }
+
     match create_container(
         &request.name,
         &request.image,
         state.ssh_connect_timeout_seconds,
     ) {
-        Ok(server) => Ok((
-            StatusCode::CREATED,
-            Json(CreateContainerResponse {
-                name: request.name,
-                image: request.image,
-                server,
-            }),
-        )),
+        Ok((server, container_id)) => {
+            let save_result = state
+                .database
+                .lock()
+                .map_err(|_| "database lock was poisoned".to_owned())
+                .and_then(|database| {
+                    store_container_id(&database, &request.user_id, &container_id)
+                        .map_err(|error| error.to_string())
+                });
+            if let Err(error) = save_result {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "container {container_id} was created, but its user mapping could not be saved: {error}"
+                        ),
+                    }),
+                ));
+            }
+
+            Ok((
+                StatusCode::CREATED,
+                Json(CreateContainerResponse {
+                    container_id,
+                    name: request.name,
+                    image: request.image,
+                    server,
+                }),
+            ))
+        }
         Err(error) => Err((
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
@@ -152,7 +190,7 @@ fn create_container(
     name: &str,
     image: &str,
     ssh_connect_timeout_seconds: u64,
-) -> Result<IpAddr, Box<dyn Error>> {
+) -> Result<(IpAddr, String), Box<dyn Error>> {
     validate_container_name(name)?;
     if image.is_empty() || image.starts_with('-') {
         return Err("image must be non-empty and must not start with '-'".into());
@@ -199,11 +237,52 @@ fn create_container(
     if !output.status.success() {
         return Err(format!("SSH/Docker command failed with status {}", output.status).into());
     }
+    let container_id = parse_container_id(&output.stdout)?;
 
     if let Err(error) = increment_container_count(server_ip) {
         eprintln!("warning: container was created, but its load count was not updated: {error}");
     }
-    Ok(server_ip)
+    Ok((server_ip, container_id))
+}
+
+fn open_database(path: &str) -> Result<Connection, Box<dyn Error>> {
+    let database = Connection::open(path)?;
+    initialize_database(&database)?;
+    Ok(database)
+}
+
+fn initialize_database(database: &Connection) -> Result<(), rusqlite::Error> {
+    database.execute_batch(
+        "CREATE TABLE IF NOT EXISTS user_containers (
+            container_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_containers_user_id
+            ON user_containers(user_id);",
+    )
+}
+
+fn store_container_id(
+    database: &Connection,
+    user_id: &str,
+    container_id: &str,
+) -> Result<(), rusqlite::Error> {
+    database.execute(
+        "INSERT INTO user_containers (container_id, user_id) VALUES (?1, ?2)",
+        params![container_id, user_id],
+    )?;
+    Ok(())
+}
+
+fn parse_container_id(stdout: &[u8]) -> Result<String, Box<dyn Error>> {
+    let container_id = std::str::from_utf8(stdout)?.trim();
+    if !(12..=64).contains(&container_id.len())
+        || !container_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("Docker did not return a valid container ID".into());
+    }
+    Ok(container_id.to_owned())
 }
 
 fn increment_container_count(ip: IpAddr) -> Result<(), Box<dyn Error>> {

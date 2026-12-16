@@ -39,8 +39,41 @@ fn counts_non_empty_docker_output_lines() {
 }
 
 #[test]
+fn parses_docker_container_id() {
+    let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        parse_container_id(format!("{id}\n").as_bytes()).unwrap(),
+        id
+    );
+    assert!(parse_container_id(b"not-a-container-id\n").is_err());
+}
+
+#[test]
+fn stores_distinct_container_ids_for_their_users() {
+    let database = rusqlite::Connection::open_in_memory().unwrap();
+    initialize_database(&database).unwrap();
+    store_container_id(&database, "user-1", "container-1").unwrap();
+    store_container_id(&database, "user-1", "container-2").unwrap();
+    store_container_id(&database, "user-2", "container-3").unwrap();
+
+    let mut statement = database
+        .prepare(
+            "SELECT container_id FROM user_containers WHERE user_id = ?1 ORDER BY container_id",
+        )
+        .unwrap();
+    let ids = statement
+        .query_map(["user-1"], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+
+    assert_eq!(ids, ["container-1", "container-2"]);
+}
+
+#[test]
 fn yaml_config_contains_valid_settings_and_server_inventory() {
-    let config: Config = serde_yaml::from_str(include_str!("../configuration/config.yaml")).unwrap();
+    let config: Config =
+        serde_yaml::from_str(include_str!("../configuration/config.yaml")).unwrap();
     config.validate().unwrap();
     assert_eq!(config.servers.len(), 2);
 }
@@ -48,7 +81,7 @@ fn yaml_config_contains_valid_settings_and_server_inventory() {
 #[test]
 fn rejects_config_with_zero_monitor_interval() {
     let config: Config = serde_yaml::from_str(
-        "host: 127.0.0.1\nport: 3000\nmonitor_interval_minutes: 0\nssh_connect_timeout_seconds: 5\nservers:\n  - 192.0.2.10\n",
+        "host: 127.0.0.1\nport: 3000\nmonitor_interval_minutes: 0\nssh_connect_timeout_seconds: 5\nCLOUD_DB_PATH: cloudDB/togetherwecloud.sqlite3\nservers:\n  - 192.0.2.10\n",
     )
     .unwrap();
     assert_eq!(

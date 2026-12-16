@@ -8,6 +8,8 @@ pub struct Config {
     pub port: u16,
     pub monitor_interval_minutes: u64,
     pub ssh_connect_timeout_seconds: u64,
+    #[serde(rename = "CLOUD_DB_PATH")]
+    pub database_path: String,
     pub servers: Vec<IpAddr>,
 }
 
@@ -26,6 +28,9 @@ impl Config {
         }
         if self.ssh_connect_timeout_seconds == 0 {
             return Err("ssh_connect_timeout_seconds must be greater than zero");
+        }
+        if self.database_path.trim().is_empty() {
+            return Err("configuration CLOUD_DB_PATH must not be empty");
         }
         if self.servers.is_empty() {
             return Err("configuration must contain at least one server");

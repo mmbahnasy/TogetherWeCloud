@@ -16,6 +16,7 @@ host: 127.0.0.1
 port: 3000
 monitor_interval_minutes: 30
 ssh_connect_timeout_seconds: 5
+CLOUD_DB_PATH: cloudDB/togetherwecloud.sqlite3
 servers:
   - 192.0.2.10
   - 192.0.2.11
@@ -37,7 +38,8 @@ Available endpoints:
 
 - `GET /health` - reports API health
 - `GET /servers` - reports container counts and server errors
-- `POST /containers` - creates a container on the least-loaded server
+- `POST /containers` - creates a container on the least-loaded server and
+  stores its Docker-generated ID against the requesting user in SQLite
 
 Check the server:
 
@@ -51,18 +53,28 @@ Create a container:
 ```sh
 curl -X POST http://127.0.0.1:3000/containers \
   -H 'Content-Type: application/json' \
-  -d '{"name":"demo","image":"nginx:latest"}'
+  -d '{"user_id":"user-123","name":"demo","image":"nginx:latest"}'
 ```
 
-A successful request returns the server selected for the container:
+A successful request returns the Docker-generated unique container ID and the
+server selected for the container:
 
 ```json
 {
+  "container_id": "0123456789abcdef...",
   "name": "demo",
   "image": "nginx:latest",
   "server": "192.0.2.10"
 }
 ```
+
+Container ownership is stored in the `user_containers` SQLite table in the
+database configured by `CLOUD_DB_PATH`. The database records one row
+per container, so a user can own multiple containers. To create the empty
+schema without starting the API, run `python scripts/create_db.py`; it reads
+`CLOUD_DB_PATH` from `configuration/config.yaml`. Pass `--db <path>` to
+override the database file or `--config <path>` to use another configuration
+file. The script leaves an existing database unchanged.
 
 Run with a custom config file:
 
